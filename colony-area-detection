@@ -1,0 +1,895 @@
+import cv2
+import tkinter as tk
+from tkinter import filedialog, simpledialog
+import os
+import pandas as pd
+import numpy as np
+
+# =========================
+# SETTINGS
+# =========================
+reference_distance_mm = 12.7   # mm between 2 reference clicks
+
+DEFAULT_V_LOW = 0
+DEFAULT_V_HIGH = 220
+V_STEP = 5                     # keyboard threshold adjustment step
+
+min_area_px = 15
+mask_brush_radius = 25         # pixels for exclusion mask drawing
+manual_add_radius = 3         # pixels for force-add circular colony
+local_patch_radius = 30        # pixels for local edge-based detection
+local_v_high_default = 245     # permissive local threshold upper bound
+
+# export settings
+EXPORT_PAD_PX = 40
+EXPORT_BAR_MM = 15.0
+
+# =========================
+# GLOBAL STATE (per image)
+# =========================
+reference_points = []
+distance_pixels = None
+
+colonies = []
+toggle_history = []
+
+new_image = None
+new_image_OG = None
+
+v_low = DEFAULT_V_LOW
+v_high = DEFAULT_V_HIGH
+
+# Plate ROI
+roi_circle_points = []
+roi_center = None
+roi_radius = None
+roi_accepted = False
+
+# Manual exclusion mask
+manual_mask = None                  # uint8 image, 255 = excluded
+mask_circles = []                   # list of (x, y, radius)
+mask_mode = False
+
+# Manual add / local edge modes
+add_mode = False                    # n = force-add circular colony
+edge_mode = False                   # e = local edge-based add
+manual_add_history = []             # indices into colonies list for undo
+local_v_high = local_v_high_default
+
+# =========================
+# HELPERS
+# =========================
+def draw_reference_points(img):
+    for (x, y) in reference_points:
+        cv2.circle(img, (x, y), 4, (0, 0, 255), -1)
+
+
+def draw_colonies(img):
+    for c in colonies:
+        is_manual = c.get("manual", False)
+        if c["keep"]:
+            color = (0, 0, 255) if not is_manual else (255, 0, 255)  # red auto/kept, magenta manual
+            thickness = 2
+        else:
+            color = (120, 120, 120)
+            thickness = 1
+        cv2.drawContours(img, [c["contour"]], -1, color, thickness, cv2.LINE_AA)
+
+
+def draw_roi_circle(img):
+    global roi_center, roi_radius, roi_circle_points, roi_accepted
+
+    if roi_center is not None and roi_radius is not None:
+        col = (0, 255, 0) if roi_accepted else (0, 255, 255)
+        cv2.circle(img, roi_center, int(roi_radius), col, 2, cv2.LINE_AA)
+
+    for (x, y) in roi_circle_points:
+        cv2.circle(img, (x, y), 4, (255, 255, 0), -1)
+
+
+def draw_manual_mask_overlay(img):
+    global manual_mask, mask_mode, mask_circles
+
+    if manual_mask is None:
+        return img
+
+    overlay = img.copy()
+    blue = np.zeros_like(img)
+    blue[:, :] = (255, 0, 0)
+
+    excluded = manual_mask > 0
+    blended = cv2.addWeighted(img, 0.55, blue, 0.45, 0)
+    overlay[excluded] = blended[excluded]
+
+    for (x, y, r) in mask_circles:
+        cv2.circle(overlay, (x, y), r, (255, 255, 0), 1, cv2.LINE_AA)
+
+    if mask_mode:
+        cv2.putText(
+            overlay,
+            "MASK MODE: left-click add exclusion, right-click undo, press m to finish",
+            (10, 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA
+        )
+
+    return overlay
+
+
+def draw_status_text(img):
+    global v_low, v_high, roi_accepted, mask_mode, reference_points
+    global add_mode, edge_mode, manual_add_radius, local_patch_radius, local_v_high
+
+    status_lines = [
+        f"V_LOW: {v_low}   V_HIGH: {v_high}",
+        "[ / ] = V_LOW down/up     ; / ' = V_HIGH down/up",
+        "t = type exact V values     r = re-run autodetect",
+        f"ROI accepted: {roi_accepted}     Ref points: {len(reference_points)}/2",
+        f"Mask mode: {mask_mode}     Add mode (n): {add_mode}     Edge mode (e): {edge_mode}",
+        f"Manual radius ,/. : {manual_add_radius}px     Local patch -/= : {local_patch_radius}px     Local VHigh 9/0 : {local_v_high}"
+    ]
+
+    x0 = 20
+    y0 = 30
+    for i, text in enumerate(status_lines):
+        y = y0 + i * 20
+        cv2.putText(img, text, (x0, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(img, text, (x0, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
+
+
+def redraw():
+    global new_image
+    new_image = new_image_OG.copy()
+    draw_roi_circle(new_image)
+    draw_reference_points(new_image)
+    draw_colonies(new_image)
+    new_image = draw_manual_mask_overlay(new_image)
+    draw_status_text(new_image)
+
+
+def contour_centroid(cnt):
+    M = cv2.moments(cnt)
+    if M["m00"] == 0:
+        pts = cnt.reshape(-1, 2)
+        return (int(np.mean(pts[:, 0])), int(np.mean(pts[:, 1])))
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"])
+    return (cx, cy)
+
+
+def point_in_contour(x, y, cnt):
+    return cv2.pointPolygonTest(cnt, (x, y), False) >= 0
+
+
+def make_circle_mask(shape_hw, center, radius):
+    h, w = shape_hw
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(mask, center, int(radius), 255, thickness=-1)
+    return mask
+
+
+def rebuild_manual_mask(shape_hw):
+    global manual_mask, mask_circles
+    h, w = shape_hw
+    manual_mask = np.zeros((h, w), dtype=np.uint8)
+    for (x, y, r) in mask_circles:
+        cv2.circle(manual_mask, (x, y), int(r), 255, thickness=-1)
+
+
+def make_circle_contour(x, y, r, n_points=50):
+    pts = []
+    for t in np.linspace(0, 2 * np.pi, n_points, endpoint=False):
+        px = int(round(x + r * np.cos(t)))
+        py = int(round(y + r * np.sin(t)))
+        pts.append([px, py])
+    return np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+
+
+def contour_inside_allowed_region(cnt):
+    """
+    Check centroid is inside plate ROI and outside exclusion mask.
+    """
+    global roi_center, roi_radius, manual_mask
+
+    cx, cy = contour_centroid(cnt)
+
+    if roi_center is None or roi_radius is None:
+        return False
+
+    if cv2.norm((cx, cy), roi_center) > roi_radius:
+        return False
+
+    if manual_mask is not None:
+        h, w = manual_mask.shape
+        if 0 <= cy < h and 0 <= cx < w and manual_mask[cy, cx] > 0:
+            return False
+
+    return True
+
+
+def add_colony_from_contour(cnt, manual=False):
+    global colonies, manual_add_history
+
+    if cnt is None or len(cnt) < 3:
+        return False
+
+    if not contour_inside_allowed_region(cnt):
+        print("Proposed colony is outside allowed region or inside masked area.")
+        return False
+
+    area = float(cv2.contourArea(cnt))
+    if area <= 0:
+        return False
+
+    cx, cy = contour_centroid(cnt)
+    colonies.append({
+        "contour": cnt,
+        "area_px": area,
+        "centroid": (cx, cy),
+        "keep": True,
+        "manual": manual
+    })
+    if manual:
+        manual_add_history.append(len(colonies) - 1)
+    return True
+
+
+def detect_colonies_auto(bgr_img_resized, show_mask=False):
+    """
+    Detect colonies using a V-channel range in HSV INSIDE circular ROI,
+    excluding user-masked regions.
+    """
+    global v_low, v_high, min_area_px, roi_center, roi_radius, roi_accepted, manual_mask
+
+    if not roi_accepted or roi_center is None or roi_radius is None:
+        print("ROI circle not accepted yet; cannot auto-detect.")
+        return []
+
+    hsv = cv2.cvtColor(bgr_img_resized, cv2.COLOR_BGR2HSV)
+
+    lower = np.array([0, 0, v_low], dtype=np.uint8)
+    upper = np.array([180, 255, v_high], dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower, upper)
+
+    circle_mask = make_circle_mask(mask.shape[:2], roi_center, roi_radius)
+    mask = cv2.bitwise_and(mask, circle_mask)
+
+    if manual_mask is not None:
+        inv_exclusion = cv2.bitwise_not(manual_mask)
+        mask = cv2.bitwise_and(mask, inv_exclusion)
+
+    # More colony-friendly cleanup
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+    mask = cv2.dilate(mask, kernel, iterations=1)
+
+    if show_mask:
+        cv2.imshow("MASK_DEBUG", mask)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    out = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area <= min_area_px:
+            continue
+
+        if not contour_inside_allowed_region(cnt):
+            continue
+
+        cx, cy = contour_centroid(cnt)
+        out.append({
+            "contour": cnt,
+            "area_px": float(area),
+            "centroid": (cx, cy),
+            "keep": True,
+            "manual": False
+        })
+
+    out.sort(key=lambda d: d["area_px"], reverse=True)
+    return out
+
+
+def detect_local_colony(bgr_img, click_x, click_y, patch_radius=30, local_vhigh=245, show_patch=False):
+    """
+    Try to detect a colony near a click using a local patch with a permissive threshold.
+    Returns contour in full-image coordinates, or None.
+    """
+    h, w = bgr_img.shape[:2]
+
+    x1 = max(0, click_x - patch_radius)
+    y1 = max(0, click_y - patch_radius)
+    x2 = min(w, click_x + patch_radius)
+    y2 = min(h, click_y + patch_radius)
+
+    patch = bgr_img[y1:y2, x1:x2].copy()
+    if patch.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    v = hsv[:, :, 2]
+
+    # permissive local threshold
+    mask = cv2.inRange(v, 0, int(local_vhigh))
+
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+    mask = cv2.dilate(mask, kernel, iterations=1)
+
+    # apply local exclusion if mask exists
+    if manual_mask is not None:
+        local_excl = manual_mask[y1:y2, x1:x2]
+        inv_excl = cv2.bitwise_not(local_excl)
+        mask = cv2.bitwise_and(mask, inv_excl)
+
+    if show_patch:
+        cv2.imshow("LOCAL_MASK_DEBUG", mask)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    best_cnt = None
+    best_dist = None
+    local_click_x = click_x - x1
+    local_click_y = click_y - y1
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 1:
+            continue
+
+        cx, cy = contour_centroid(cnt)
+        dist = ((cx - local_click_x) ** 2 + (cy - local_click_y) ** 2) ** 0.5
+
+        # prefer nearby contours; slight bias against tiny noise
+        score = dist + (5.0 / max(area, 1.0))
+        if best_dist is None or score < best_dist:
+            best_dist = score
+            best_cnt = cnt
+
+    if best_cnt is None:
+        return None
+
+    best_cnt = best_cnt.copy()
+    best_cnt[:, 0, 0] += x1
+    best_cnt[:, 0, 1] += y1
+
+    if not contour_inside_allowed_region(best_cnt):
+        return None
+
+    return best_cnt
+
+
+def rerun_detection():
+    global colonies, toggle_history, manual_add_history
+    if not roi_accepted:
+        print("Accept ROI circle first (press 'a').")
+        return
+    if len(reference_points) != 2:
+        print("Need 2 reference points before auto-detect.")
+        return
+    colonies = detect_colonies_auto(new_image_OG, show_mask=True)
+    toggle_history = []
+    manual_add_history = []
+    print(f"Re-detected {len(colonies)} colonies (V range: {v_low}-{v_high}) within circle ROI and outside masked areas.")
+    redraw()
+
+
+def compute_normalized_area(area_px, distance_pixels):
+    return area_px * (reference_distance_mm / distance_pixels) ** 2
+
+
+def square_crop_bgr(bgr_img, center, radius, pad=0):
+    h, w = bgr_img.shape[:2]
+    cx, cy = center
+    r = int(radius) + int(pad)
+
+    x1 = max(0, cx - r)
+    y1 = max(0, cy - r)
+    x2 = min(w, cx + r)
+    y2 = min(h, cy + r)
+
+    crop_bgr = bgr_img[y1:y2, x1:x2].copy()
+    return crop_bgr, (x1, y1)
+
+
+def draw_colonies_on_bgr(bgr_img, colonies, offset_xy=(0, 0), keep_only=True, color=(0, 0, 255), thickness=2):
+    ox, oy = offset_xy
+    out = bgr_img.copy()
+    for c in colonies:
+        if keep_only and not c.get("keep", True):
+            continue
+        cnt = c["contour"].copy()
+        cnt[:, 0, 0] = cnt[:, 0, 0] - ox
+        cnt[:, 0, 1] = cnt[:, 0, 1] - oy
+        cv2.drawContours(out, [cnt], -1, color, thickness, cv2.LINE_AA)
+    return out
+
+
+def draw_scale_bar_bgr(bgr_img, px_per_mm, bar_mm=10.0, pad=18, thickness=4):
+    if px_per_mm is None or px_per_mm <= 0:
+        return bgr_img
+
+    h, w = bgr_img.shape[:2]
+    bar_px = int(round(bar_mm * px_per_mm))
+    bar_px = max(10, min(bar_px, w - 2 * pad - 10))
+
+    y = h - pad
+    x2 = w - pad
+    x1 = x2 - bar_px
+
+    out = bgr_img.copy()
+
+    cv2.line(out, (x1, y), (x2, y), (255, 255, 255), thickness, cv2.LINE_AA)
+    cv2.line(out, (x1, y - 8), (x1, y + 8), (255, 255, 255), max(1, thickness // 2), cv2.LINE_AA)
+    cv2.line(out, (x2, y - 8), (x2, y + 8), (255, 255, 255), max(1, thickness // 2), cv2.LINE_AA)
+
+    cv2.putText(out, f"{bar_mm:g} mm", (x1, y - 8),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def remove_colony_by_index(idx):
+    """
+    Safely pop one colony and fix stored histories.
+    """
+    global colonies, manual_add_history, toggle_history
+
+    if not (0 <= idx < len(colonies)):
+        return
+
+    colonies.pop(idx)
+    manual_add_history = [i - 1 if i > idx else i for i in manual_add_history if i != idx]
+    toggle_history = [i - 1 if i > idx else i for i in toggle_history if i != idx]
+
+
+# =========================
+# MOUSE CALLBACK
+# =========================
+def on_mouse(event, x, y, flags, param):
+    global distance_pixels, colonies, toggle_history
+    global roi_circle_points, roi_center, roi_radius, roi_accepted
+    global mask_mode, mask_circles, manual_mask
+    global add_mode, edge_mode, manual_add_history, manual_add_radius, local_patch_radius, local_v_high
+
+    if event == cv2.EVENT_LBUTTONDOWN:
+
+        # STEP 0: choose ROI circle first
+        if not roi_accepted:
+            roi_circle_points.append((x, y))
+            if len(roi_circle_points) == 1:
+                roi_center = (x, y)
+                roi_radius = None
+            elif len(roi_circle_points) == 2:
+                roi_center = roi_circle_points[0]
+                roi_radius = int(cv2.norm(roi_circle_points[0], roi_circle_points[1]))
+            redraw()
+            return
+
+        # STEP 0.5: manual exclusion mask drawing
+        if mask_mode:
+            mask_circles.append((x, y, mask_brush_radius))
+            rebuild_manual_mask(new_image_OG.shape[:2])
+            redraw()
+            return
+
+        # STEP 0.75: force-add mode
+        if add_mode:
+            cnt = make_circle_contour(x, y, manual_add_radius)
+            ok = add_colony_from_contour(cnt, manual=True)
+            if ok:
+                print(f"Added manual circular colony at ({x}, {y}) with radius {manual_add_radius}px.")
+            else:
+                print("Could not add manual colony at that location.")
+            redraw()
+            return
+
+        # STEP 0.80: local edge-based add mode
+        if edge_mode:
+            cnt = detect_local_colony(
+                new_image_OG,
+                x,
+                y,
+                patch_radius=local_patch_radius,
+                local_vhigh=local_v_high,
+                show_patch=True
+            )
+            if cnt is not None:
+                ok = add_colony_from_contour(cnt, manual=True)
+                if ok:
+                    print(f"Added local edge-based colony near ({x}, {y}).")
+                else:
+                    print("Local contour found, but it was outside allowed region.")
+            else:
+                print("No local contour found near click. Try larger patch radius, higher local VHigh, or use n mode.")
+            redraw()
+            return
+
+        # STEP 1: Collect 2 reference points
+        if len(reference_points) < 2:
+            reference_points.append((x, y))
+            if len(reference_points) == 2:
+                distance_pixels = cv2.norm(reference_points[0], reference_points[1])
+                colonies[:] = detect_colonies_auto(new_image_OG, show_mask=True)
+                print(f"Auto-detected {len(colonies)} colonies (V range: {v_low}-{v_high}) within circle ROI and outside masked areas.")
+            redraw()
+            return
+
+        # STEP 2: Toggle colony keep/remove
+        hit_idx = None
+        for i, c in enumerate(colonies):
+            if point_in_contour(x, y, c["contour"]):
+                hit_idx = i
+                break
+
+        if hit_idx is not None:
+            colonies[hit_idx]["keep"] = not colonies[hit_idx]["keep"]
+            toggle_history.append(hit_idx)
+            redraw()
+
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        if mask_mode:
+            if mask_circles:
+                mask_circles.pop()
+                rebuild_manual_mask(new_image_OG.shape[:2])
+                redraw()
+                print("Undid last mask circle.")
+            return
+
+        if add_mode or edge_mode:
+            if manual_add_history:
+                idx = manual_add_history[-1]
+                remove_colony_by_index(idx)
+                redraw()
+                print("Undid last manually added colony.")
+            else:
+                print("No manually added colony to undo.")
+            return
+
+        if toggle_history:
+            idx = toggle_history.pop()
+            if 0 <= idx < len(colonies):
+                colonies[idx]["keep"] = not colonies[idx]["keep"]
+                redraw()
+                print("Undid last toggle.")
+
+
+# =========================
+# MAIN
+# =========================
+root = tk.Tk()
+root.withdraw()
+
+directory_path = filedialog.askdirectory(title="Select a directory with image files")
+
+if directory_path:
+    annotated_folder = os.path.join(directory_path, 'annotated')
+    os.makedirs(annotated_folder, exist_ok=True)
+
+    images = [file for file in os.listdir(directory_path) if file.lower().endswith(".jpg")]
+
+    for image_path in images:
+        vlow_in = simpledialog.askinteger(
+            "V Low",
+            f"V_LOW for {image_path}\n(0–255; raise to ignore very dark noise):",
+            initialvalue=int(v_low),
+            minvalue=0,
+            maxvalue=255
+        )
+        if vlow_in is None:
+            print(f"Skipped {image_path} (cancelled V_LOW prompt).")
+            continue
+
+        vhigh_in = simpledialog.askinteger(
+            "V High",
+            f"V_HIGH for {image_path}\n(0–255; raise to include lighter colonies):",
+            initialvalue=int(v_high),
+            minvalue=0,
+            maxvalue=255
+        )
+        if vhigh_in is None:
+            print(f"Skipped {image_path} (cancelled V_HIGH prompt).")
+            continue
+
+        v_low = int(vlow_in)
+        v_high = int(vhigh_in)
+        if v_low > v_high:
+            v_low, v_high = v_high, v_low
+
+        # Reset per-image state
+        reference_points = []
+        distance_pixels = None
+        colonies = []
+        toggle_history = []
+
+        roi_circle_points = []
+        roi_center = None
+        roi_radius = None
+        roi_accepted = False
+
+        manual_mask = None
+        mask_circles = []
+        mask_mode = False
+
+        add_mode = False
+        edge_mode = False
+        manual_add_history = []
+        manual_add_radius = 10
+        local_patch_radius = 30
+        local_v_high = local_v_high_default
+
+        img = cv2.imread(os.path.join(directory_path, image_path))
+        if img is None:
+            print(f"Could not read: {image_path}")
+            continue
+
+        size_factor = 0.6
+        h, w, _ = img.shape
+        aspect = w / h
+        new_h = int(h * size_factor)
+        new_w = int(aspect * new_h)
+
+        new_image_OG = cv2.resize(img, (new_w, new_h))
+        new_image = new_image_OG.copy()
+
+        manual_mask = np.zeros(new_image_OG.shape[:2], dtype=np.uint8)
+
+        print(f"\n=== {image_path} ===")
+        print("STEP 0: Define circle ROI (plate): click center, then click edge. Press 'a' to accept.")
+        print("STEP 0.5: Press 'm' to enter mask mode and click regions to exclude before autodetect.")
+        print("STEP 1: Click 2 reference points. Then auto-detect runs inside the plate ROI and outside the excluded mask.")
+        print("STEP 2: Adjust thresholds if needed with [ ] ; ' or press t to type exact values, then press r to re-run.")
+        print("STEP 3: Press 'n' for force-add circular colonies, or 'e' for local edge-based add mode.")
+        print("        In n/e mode: left-click adds, right-click undoes last manual add.")
+        print("        ,/. changes force-add radius. -/= changes local patch size. 9/0 changes local VHigh.")
+        print("Left-click colony to toggle remove/keep. Right-click to undo toggle.")
+        print("Press 'c' to clear everything. Press 'q' to accept+save.")
+
+        cv2.namedWindow("Image")
+        cv2.setMouseCallback("Image", on_mouse)
+
+        redraw()
+
+        while True:
+            cv2.imshow("Image", new_image)
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == ord("c"):
+                roi_circle_points = []
+                roi_center = None
+                roi_radius = None
+                roi_accepted = False
+                colonies = []
+                reference_points = []
+                distance_pixels = None
+                toggle_history = []
+
+                manual_mask = np.zeros(new_image_OG.shape[:2], dtype=np.uint8)
+                mask_circles = []
+                mask_mode = False
+
+                add_mode = False
+                edge_mode = False
+                manual_add_history = []
+                manual_add_radius = 10
+                local_patch_radius = 30
+                local_v_high = local_v_high_default
+
+                print("Cleared ROI circle + mask + reference points + detections.")
+                redraw()
+
+            elif key == ord("a"):
+                if roi_center is not None and roi_radius is not None and roi_radius > 5:
+                    roi_accepted = True
+                    print(f"Accepted ROI circle: center={roi_center}, radius_px={roi_radius}")
+                    print("Optional: press 'm' to mask out unwanted plate regions before selecting reference points.")
+                else:
+                    print("Need 2 clicks (center+edge) to define circle ROI before accepting.")
+                redraw()
+
+            elif key == ord("m"):
+                if not roi_accepted:
+                    print("Accept ROI circle first (press 'a').")
+                else:
+                    if add_mode:
+                        add_mode = False
+                    if edge_mode:
+                        edge_mode = False
+                    mask_mode = not mask_mode
+                    state = "ON" if mask_mode else "OFF"
+                    print(f"Mask mode {state}.")
+                    if mask_mode:
+                        print("Left-click to add exclusion circles. Right-click to undo the last one. Press 'm' again when done.")
+                    redraw()
+
+            elif key == ord("n"):
+                if not roi_accepted:
+                    print("Accept ROI circle first (press 'a').")
+                else:
+                    if mask_mode:
+                        mask_mode = False
+                    if edge_mode:
+                        edge_mode = False
+                    add_mode = not add_mode
+                    state = "ON" if add_mode else "OFF"
+                    print(f"Manual add mode {state}.")
+                    if add_mode:
+                        print("Left-click to force-add a circular colony. Right-click to undo last manual add.")
+                    redraw()
+
+            elif key == ord("e"):
+                if not roi_accepted:
+                    print("Accept ROI circle first (press 'a').")
+                else:
+                    if mask_mode:
+                        mask_mode = False
+                    if add_mode:
+                        add_mode = False
+                    edge_mode = not edge_mode
+                    state = "ON" if edge_mode else "OFF"
+                    print(f"Local edge add mode {state}.")
+                    if edge_mode:
+                        print("Left-click near a missed colony to detect it locally. Right-click to undo last manual add.")
+                    redraw()
+
+            elif key == ord("r"):
+                rerun_detection()
+
+            elif key == ord("["):
+                v_low = max(0, v_low - V_STEP)
+                if v_low > v_high:
+                    v_low = v_high
+                print(f"V_LOW -> {v_low}")
+                redraw()
+
+            elif key == ord("]"):
+                v_low = min(255, v_low + V_STEP)
+                if v_low > v_high:
+                    v_low = v_high
+                print(f"V_LOW -> {v_low}")
+                redraw()
+
+            elif key == ord(";"):
+                v_high = max(0, v_high - V_STEP)
+                if v_high < v_low:
+                    v_high = v_low
+                print(f"V_HIGH -> {v_high}")
+                redraw()
+
+            elif key == ord("'"):
+                v_high = min(255, v_high + V_STEP)
+                if v_high < v_low:
+                    v_high = v_low
+                print(f"V_HIGH -> {v_high}")
+                redraw()
+
+            elif key == ord("t"):
+                typed_vlow = simpledialog.askinteger(
+                    "Set V Low",
+                    f"Current V_LOW = {v_low}\nEnter new V_LOW (0-255):",
+                    initialvalue=int(v_low),
+                    minvalue=0,
+                    maxvalue=255
+                )
+                if typed_vlow is not None:
+                    typed_vhigh = simpledialog.askinteger(
+                        "Set V High",
+                        f"Current V_HIGH = {v_high}\nEnter new V_HIGH (0-255):",
+                        initialvalue=int(v_high),
+                        minvalue=0,
+                        maxvalue=255
+                    )
+                    if typed_vhigh is not None:
+                        v_low = int(typed_vlow)
+                        v_high = int(typed_vhigh)
+                        if v_low > v_high:
+                            v_low, v_high = v_high, v_low
+                        print(f"Updated thresholds: V_LOW={v_low}, V_HIGH={v_high}")
+                        redraw()
+
+            elif key == ord(","):
+                manual_add_radius = max(2, manual_add_radius - 1)
+                print(f"Manual add radius -> {manual_add_radius}px")
+                redraw()
+
+            elif key == ord("."):
+                manual_add_radius = min(100, manual_add_radius + 1)
+                print(f"Manual add radius -> {manual_add_radius}px")
+                redraw()
+
+            elif key == ord("-"):
+                local_patch_radius = max(5, local_patch_radius - 2)
+                print(f"Local patch radius -> {local_patch_radius}px")
+                redraw()
+
+            elif key == ord("="):
+                local_patch_radius = min(200, local_patch_radius + 2)
+                print(f"Local patch radius -> {local_patch_radius}px")
+                redraw()
+
+            elif key == ord("9"):
+                local_v_high = max(0, local_v_high - 5)
+                print(f"Local VHigh -> {local_v_high}")
+                redraw()
+
+            elif key == ord("0"):
+                local_v_high = min(255, local_v_high + 5)
+                print(f"Local VHigh -> {local_v_high}")
+                redraw()
+
+            elif key == ord("q"):
+                break
+
+        image_name = os.path.splitext(image_path)[0]
+
+        if roi_accepted and roi_center is not None and roi_radius is not None:
+            clean_base, (x_off, y_off) = square_crop_bgr(new_image_OG, roi_center, roi_radius, pad=EXPORT_PAD_PX)
+
+            px_per_mm = None
+            if distance_pixels and distance_pixels > 0:
+                px_per_mm = distance_pixels / reference_distance_mm
+
+            clean_scalebar_only = draw_scale_bar_bgr(clean_base, px_per_mm, bar_mm=EXPORT_BAR_MM, pad=18, thickness=4)
+
+            png_scalebar_only = os.path.join(annotated_folder, f"{image_name}_crop.png")
+            cv2.imwrite(png_scalebar_only, clean_scalebar_only)
+            print(f"Saved (no colonies): {png_scalebar_only}")
+
+            clean_with_colonies = draw_colonies_on_bgr(
+                clean_scalebar_only,
+                colonies,
+                offset_xy=(x_off, y_off),
+                keep_only=True,
+                color=(0, 0, 255),
+                thickness=2
+            )
+
+            png_with_colonies = os.path.join(annotated_folder, f"{image_name}_crop_c.png")
+            cv2.imwrite(png_with_colonies, clean_with_colonies)
+            print(f"Saved (with colonies): {png_with_colonies}")
+
+        else:
+            print("ROI circle not accepted; skipping clean square PNG exports.")
+
+        kept = [c for c in colonies if c["keep"]]
+        rows = []
+
+        if len(reference_points) == 2 and distance_pixels and distance_pixels > 0:
+            for c in kept:
+                cx, cy = c["centroid"]
+                norm_area = compute_normalized_area(c["area_px"], distance_pixels)
+                rows.append((cx, cy, norm_area, c.get("manual", False)))
+        else:
+            for c in kept:
+                cx, cy = c["centroid"]
+                rows.append((cx, cy, c["area_px"], c.get("manual", False)))
+
+        colony_data = pd.DataFrame(rows, columns=["X", "Y", "Normalized Area", "Manual_Add"])
+        colony_data["V_LOW"] = v_low
+        colony_data["V_HIGH"] = v_high
+        colony_data["min_area_px"] = min_area_px
+        colony_data["Kept_Count"] = len(kept)
+        colony_data["Detected_Total"] = len(colonies)
+
+        colony_data["ROI_center_x"] = roi_center[0] if roi_center else np.nan
+        colony_data["ROI_center_y"] = roi_center[1] if roi_center else np.nan
+        colony_data["ROI_radius_px"] = roi_radius if roi_radius else np.nan
+        colony_data["ROI_accepted"] = bool(roi_accepted)
+        colony_data["Manual_Mask_Used"] = len(mask_circles) > 0
+        colony_data["Mask_Circle_Count"] = len(mask_circles)
+        colony_data["Manual_Add_Count"] = sum(1 for c in kept if c.get("manual", False))
+
+        output_csv_file = os.path.join(annotated_folder, f"{image_name}_colony_data.csv")
+        colony_data.to_csv(output_csv_file, index=False)
+        print(f"Colony data saved to {output_csv_file}")
+
+else:
+    print("No directory selected.")
+
+cv2.destroyAllWindows()
