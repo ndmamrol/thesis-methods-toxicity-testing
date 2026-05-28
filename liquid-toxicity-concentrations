@@ -1,0 +1,2022 @@
+
+
+import os
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from datetime import datetime
+from matplotlib.colors import to_rgb
+
+# ============================================================
+# USER SETTINGS
+# ============================================================
+FOLDER = r"C:/Users/ndmamrol/OneDrive - Massachusetts Institute of Technology/Graduate School/Polymer Science Research/biodeg_add_paper/Disperse Dyes/liquid toxicity/20260401"
+CELL_CALIBRATION_CSV = os.path.join(
+    FOLDER,
+    "p_lemoignei_cell_concentration_calibration.csv"
+)
+
+TIMEPOINTS = [f"t{i}" for i in range(11)]   # t0 ... t11
+CONCENTRATIONS = [0.1, 0.2, 0.4]
+PLOT_CONCENTRATIONS = {c: c/2 for c in CONCENTRATIONS}
+
+ADDITIVE_GROUPS = [
+    [16, 17, 18, 19],
+    [20, 21, 22, 23],
+    [24, 25, 26, 27],
+    [28, 30, 31, 32],   # skip 29
+]
+
+DATE_PREFIX = "20260326"
+
+# wavelength labels in the files
+LABEL_WAVELENGTHS = {
+    "Label1": 350,
+    "Label2": 610,
+    "Label3": 750,
+}
+ALL_LABELS = ["Label1", "Label2", "Label3"]
+
+# optional "primary" wavelength label mapping per dye
+ADV_LABEL_MAP = {
+    16: "Label1",
+    17: "Label1",
+    18: "Label3",
+    19: "Label3",
+    20: "Label2",
+    21: "Label1",
+    22: "Label1",
+    23: "Label1",
+    24: "Label1",
+    25: "Label1",
+    26: "Label1",
+    27: "Label1",
+    28: "Label3",
+    30: "Label3",
+    31: "Label3",
+    32: "Label3",
+}
+
+ADV_BASE_COLORS = {
+    16: "#ff968a",
+    17: "#9cbbda",
+    18: "#ffccd3",
+    19: "#a593bf",
+    20: "#cd7385",
+    21: "#e694b3",
+    22: "#d98489",
+    23: "#fbadc4",
+    24: "#efa475",
+    25: "#fcbdcf",
+    26: "#fffa8a",
+    27: "#fefbc7",
+    28: "#ffb7cb",
+    30: "#ffffab",
+    31: "#fef78e",
+    32: "#ffc597",
+}
+
+CONC_SHADE_MAP = {
+    0.1: 1.15,
+    0.2: 0.85,
+    0.4: 0.60,
+}
+
+ROWS = list("ABCDEFG")
+COLS = list(range(1, 13))
+
+plt.rcParams["font.family"] = "Arial"
+plt.rcParams["pdf.fonttype"] = 42
+plt.rcParams["ps.fonttype"] = 42
+plt.rcParams["font.size"] = 10
+
+CONC_MARKER_MAP = {
+    0.04: "o",   # circle
+    0.1: "s",    # square
+    0.2: "^",    # triangle
+}
+
+# ============================================================
+# COLOR HELPERS
+# ============================================================
+def scale_color(hex_color, factor=1.0):
+    rgb = np.array(to_rgb(hex_color))
+    if factor >= 1:
+        out = rgb + (1 - rgb) * (factor - 1)
+    else:
+        out = rgb * factor
+    return np.clip(out, 0, 1)
+
+
+def get_adv_conc_color(adv, conc):
+    base = ADV_BASE_COLORS.get(int(adv), "#1f77b4")
+    factor = CONC_SHADE_MAP.get(float(conc), 1.0)
+    return scale_color(base, factor)
+
+
+# ============================================================
+# PLATE LAYOUT HELPERS
+# ============================================================
+def make_group_file_stub(group):
+    if group == [28, 30, 31, 32]:
+        return "28-32"
+    return f"{min(group)}-{max(group)}"
+
+
+def make_plate_map(group):
+    a1, a2, a3, a4 = group
+
+    return {
+        "A": [
+            f"Add{a1}_0.1_R1", f"Add{a1}_0.1_R2", f"Add{a1}_0.1_R3",
+            f"Add{a1}_0.1_R1_NOBACT", f"Add{a1}_0.1_R2_NOBACT", f"Add{a1}_0.1_R3_NOBACT",
+            f"Add{a2}_0.1_R1", f"Add{a2}_0.1_R2", f"Add{a2}_0.1_R3",
+            f"Add{a2}_0.1_R1_NOBACT", f"Add{a2}_0.1_R2_NOBACT", f"Add{a2}_0.1_R3_NOBACT",
+        ],
+        "B": [
+            f"Add{a1}_0.2_R1", f"Add{a1}_0.2_R2", f"Add{a1}_0.2_R3",
+            f"Add{a1}_0.2_R1_NOBACT", f"Add{a1}_0.2_R2_NOBACT", f"Add{a1}_0.2_R3_NOBACT",
+            f"Add{a2}_0.2_R1", f"Add{a2}_0.2_R2", f"Add{a2}_0.2_R3",
+            f"Add{a2}_0.2_R1_NOBACT", f"Add{a2}_0.2_R2_NOBACT", f"Add{a2}_0.2_R3_NOBACT",
+        ],
+        "C": [
+            f"Add{a1}_0.4_R1", f"Add{a1}_0.4_R2", f"Add{a1}_0.4_R3",
+            f"Add{a1}_0.4_R1_NOBACT", f"Add{a1}_0.4_R2_NOBACT", f"Add{a1}_0.4_R3_NOBACT",
+            f"Add{a2}_0.4_R1", f"Add{a2}_0.4_R2", f"Add{a2}_0.4_R3",
+            f"Add{a2}_0.4_R1_NOBACT", f"Add{a2}_0.4_R2_NOBACT", f"Add{a2}_0.4_R3_NOBACT",
+        ],
+        "D": [
+            f"Add{a3}_0.1_R1", f"Add{a3}_0.1_R2", f"Add{a3}_0.1_R3",
+            f"Add{a3}_0.1_R1_NOBACT", f"Add{a3}_0.1_R2_NOBACT", f"Add{a3}_0.1_R3_NOBACT",
+            f"Add{a4}_0.1_R1", f"Add{a4}_0.1_R2", f"Add{a4}_0.1_R3",
+            f"Add{a4}_0.1_R1_NOBACT", f"Add{a4}_0.1_R2_NOBACT", f"Add{a4}_0.1_R3_NOBACT",
+        ],
+        "E": [
+            f"Add{a3}_0.2_R1", f"Add{a3}_0.2_R2", f"Add{a3}_0.2_R3",
+            f"Add{a3}_0.2_R1_NOBACT", f"Add{a3}_0.2_R2_NOBACT", f"Add{a3}_0.2_R3_NOBACT",
+            f"Add{a4}_0.2_R1", f"Add{a4}_0.2_R2", f"Add{a4}_0.2_R3",
+            f"Add{a4}_0.2_R1_NOBACT", f"Add{a4}_0.2_R2_NOBACT", f"Add{a4}_0.2_R3_NOBACT",
+        ],
+        "F": [
+            f"Add{a3}_0.4_R1", f"Add{a3}_0.4_R2", f"Add{a3}_0.4_R3",
+            f"Add{a3}_0.4_R1_NOBACT", f"Add{a3}_0.4_R2_NOBACT", f"Add{a3}_0.4_R3_NOBACT",
+            f"Add{a4}_0.4_R1", f"Add{a4}_0.4_R2", f"Add{a4}_0.4_R3",
+            f"Add{a4}_0.4_R1_NOBACT", f"Add{a4}_0.4_R2_NOBACT", f"Add{a4}_0.4_R3_NOBACT",
+        ],
+    
+        "G": [
+            "MediaBlank", "MediaBlank", "MediaBlank",
+            "MediaBlank_NOBACT", "MediaBlank_NOBACT", "MediaBlank_NOBACT",
+            "", "", "", "", "", ""
+        ]
+    }
+
+CELL_STANDARD_CONCENTRATIONS = [0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+
+# ============================================================
+# FILE PARSING HELPERS
+# ============================================================
+def clean_header_value(s):
+    if s is None:
+        return None
+    s = str(s).strip()
+
+    # remove leading/trailing commas and whitespace
+    s = s.strip(", ").strip()
+
+    # split on commas and keep first non-empty chunk
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        return None
+
+    return parts[0]
+
+
+def parse_header_info(lines):
+    date_str = None
+    time_str = None
+    start_time_str = None
+
+    for line in lines[:60]:
+        line_clean = line.strip()
+
+        m_date = re.match(r"^Date:\s*(.+)$", line_clean)
+        if m_date:
+            date_str = clean_header_value(m_date.group(1))
+
+        m_time = re.match(r"^Time:\s*(.+)$", line_clean)
+        if m_time:
+            time_str = clean_header_value(m_time.group(1))
+
+        m_start = re.match(r"^Start Time:\s*(.+)$", line_clean)
+        if m_start:
+            start_time_str = clean_header_value(m_start.group(1))
+
+    dt_combined = None
+
+    # try Start Time first
+    if start_time_str:
+        for fmt in (
+            "%m/%d/%Y %I:%M:%S %p",
+            "%m/%d/%Y %I:%M %p",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %H:%M",
+            "%m/%d/%y %I:%M:%S %p",
+            "%m/%d/%y %I:%M %p",
+            "%m/%d/%y %H:%M:%S",
+            "%m/%d/%y %H:%M",
+        ):
+            try:
+                dt_combined = datetime.strptime(start_time_str, fmt)
+                break
+            except ValueError:
+                pass
+
+    # if Start Time failed, combine Date + Time
+    if dt_combined is None and date_str and time_str:
+        combo = f"{date_str} {time_str}"
+        for fmt in (
+            "%m/%d/%Y %I:%M:%S %p",
+            "%m/%d/%Y %I:%M %p",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %H:%M",
+            "%m/%d/%y %I:%M:%S %p",
+            "%m/%d/%y %I:%M %p",
+            "%m/%d/%y %H:%M:%S",
+            "%m/%d/%y %H:%M",
+        ):
+            try:
+                dt_combined = datetime.strptime(combo, fmt)
+                break
+            except ValueError:
+                pass
+
+    return {
+        "header_date": date_str,
+        "header_time": time_str,
+        "label_start_time": start_time_str,
+        "datetime": dt_combined,
+    }
+
+
+
+def add_cell_concentration_reference_lines(ax):
+    """Add reference lines for measured P. lemoignei calibration concentrations."""
+    for c in CELL_STANDARD_CONCENTRATIONS:
+        ax.axhline(
+            c,
+            color="gray",
+            linestyle=":",
+            linewidth=0.6,
+            alpha=0.35,
+            zorder=0,
+        )
+
+def find_label_block(lines, label_name):
+    label_idx = None
+    for i, line in enumerate(lines):
+        if f"Label: {label_name}" in line:
+            label_idx = i
+            break
+
+    if label_idx is None:
+        raise ValueError(f"Could not find 'Label: {label_name}' in file.")
+
+    table_start_idx = None
+    for i in range(label_idx, min(label_idx + 60, len(lines))):
+        stripped = lines[i].strip()
+        if stripped.startswith("<>") or re.match(r"^<>\s*[,;\t]", stripped):
+            table_start_idx = i
+            break
+
+    if table_start_idx is None:
+        raise ValueError(f"Could not find the {label_name} plate table header row.")
+
+    well_values = {}
+    row_count = 0
+    i = table_start_idx + 1
+
+    while i < len(lines) and row_count < 7:
+        raw_line = lines[i].rstrip("\n")
+        stripped_line = raw_line.strip()
+        i += 1
+
+        if not stripped_line:
+            continue
+
+        if "\t" in raw_line:
+            parts = [p.strip() for p in raw_line.split("\t")]
+        else:
+            parts = [p.strip() for p in raw_line.split(",")]
+
+        parts = [p for p in parts if p != ""]
+
+        if len(parts) < 13:
+            continue
+
+        row_letter = parts[0]
+        if row_letter not in ROWS:
+            continue
+
+        for col_num in range(1, 13):
+            try:
+                val = float(parts[col_num])
+            except ValueError:
+                val = np.nan
+            well_values[f"{row_letter}{col_num}"] = val
+
+        row_count += 1
+
+    if len(well_values) != 84:
+        raise ValueError(f"Expected 84 plate values, found {len(well_values)}.")
+
+    return well_values
+
+
+def load_all_label_blocks(lines):
+    label_blocks = {}
+    for label_name in ALL_LABELS:
+        try:
+            label_blocks[label_name] = find_label_block(lines, label_name)
+        except ValueError:
+            label_blocks[label_name] = {}
+    return label_blocks
+
+
+def parse_sample_name(sample_name):
+    if sample_name == "" or pd.isna(sample_name):
+        return {
+            "sample_type": "empty",
+            "adv": np.nan,
+            "concentration": np.nan,
+            "replicate": np.nan,
+            "no_bact": np.nan,
+        }
+
+    if sample_name.startswith("MediaBlank"):
+        return {
+            "sample_type": "MediaBlank",
+            "adv": np.nan,
+            "concentration": np.nan,
+            "replicate": np.nan,
+            "no_bact": sample_name.endswith("_NOBACT"),
+        }
+
+    m = re.match(r"^Add(\d+)_([0-9.]+)_R(\d+)(_NOBACT)?$", sample_name)
+    if not m:
+        return {
+            "sample_type": "unknown",
+            "adv": np.nan,
+            "concentration": np.nan,
+            "replicate": np.nan,
+            "no_bact": np.nan,
+        }
+
+    return {
+        "sample_type": "additive",
+        "adv": int(m.group(1)),
+        "concentration": float(m.group(2)),
+        "replicate": int(m.group(3)),
+        "no_bact": bool(m.group(4)),
+    }
+
+
+def assign_media_replicate(column_number):
+    if column_number in [1, 4]:
+        return 1
+    if column_number in [2, 5]:
+        return 2
+    if column_number in [3, 6]:
+        return 3
+    return np.nan
+
+
+# ============================================================
+# GENERAL PLOTTING HELPERS
+# ============================================================
+def clean_legend(ax):
+    handles, labels = ax.get_legend_handles_labels()
+    seen = set()
+    out_h = []
+    out_l = []
+    for h, l in zip(handles, labels):
+        if l and l not in seen:
+            out_h.append(h)
+            out_l.append(l)
+            seen.add(l)
+    if out_h:
+        ax.legend(out_h, out_l, fontsize=8, loc="best", frameon=True)
+
+
+def add_panel_label(ax, label, side="left"):
+
+    if side == "right":
+        x = 0.97
+        ha = "right"
+    else:
+        x = 0.03
+        ha = "left"
+
+    ax.text(
+        x, 0.97,
+        label,
+        transform=ax.transAxes,
+        ha=ha,
+        va="top",
+        fontsize=10
+    )
+
+def get_time_axis_label(reg_table):
+    if reg_table["datetime"].notna().any():
+        return "Time (hr)"
+    return "Timepoint index"
+
+
+def get_time_values(df):
+    if "hours_from_start" in df.columns and df["hours_from_start"].notna().any():
+        return df["hours_from_start"].values
+    return df["tp_num"].values
+
+
+# ============================================================
+# REGRESSION / CALIBRATION HELPERS
+# ============================================================
+def fit_slope_through_origin(x, y):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    mask = np.isfinite(x) & np.isfinite(y)
+    x = x[mask]
+    y = y[mask]
+
+    if len(x) < 2 or np.allclose(np.sum(x**2), 0):
+        return np.nan
+
+    return np.sum(x * y) / np.sum(x**2)
+
+
+
+
+def solve_c1_only(observed_absorbances, b1_vector):
+    y = np.asarray(observed_absorbances, dtype=float)
+    x = np.asarray(b1_vector, dtype=float)
+
+    mask = np.isfinite(y) & np.isfinite(x)
+    y = y[mask]
+    x = x[mask]
+
+    if len(y) < 1 or np.allclose(np.sum(x**2), 0):
+        return np.nan, np.nan
+
+    c1_prime = np.sum(x * y) / np.sum(x**2)
+    rss = np.sum((y - x * c1_prime) ** 2)
+    return c1_prime, rss
+
+
+def solve_c1_c2(observed_absorbances, b1_vector, b2_vector, nonnegative=True):
+    y = np.asarray(observed_absorbances, dtype=float)
+    A = np.column_stack([
+        np.asarray(b1_vector, dtype=float),
+        np.asarray(b2_vector, dtype=float)
+    ])
+
+    mask = np.isfinite(y) & np.isfinite(A).all(axis=1)
+    y = y[mask]
+    A = A[mask]
+
+    if len(y) < 2 or A.shape[0] < 2:
+        return np.nan, np.nan, np.nan
+
+    try:
+        coeffs, residuals, rank, svals = np.linalg.lstsq(A, y, rcond=None)
+        c1_prime, c2_prime = coeffs
+
+        if nonnegative:
+            c1_prime = max(0.0, c1_prime)
+            c2_prime = max(0.0, c2_prime)
+
+        rss = np.sum((y - A @ np.array([c1_prime, c2_prime])) ** 2)
+        return c1_prime, c2_prime, rss
+
+    except np.linalg.LinAlgError:
+        return np.nan, np.nan, np.nan
+
+
+# ============================================================
+# DATA LOADING
+# ============================================================
+def load_group_data(group, output_dir):
+    group_stub = make_group_file_stub(group)
+    file_basename = f"{DATE_PREFIX}_toxicity_{group_stub}" + "_{}.csv"
+    plate_map = make_plate_map(group)
+
+    all_rows = []
+
+    for tp in TIMEPOINTS:
+        filepath = os.path.join(FOLDER, file_basename.format(tp))
+        if not os.path.exists(filepath):
+            print(f"[warn] Missing file: {filepath}")
+            continue
+
+        with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
+            lines = f.readlines()
+
+        header = parse_header_info(lines)
+        label_blocks = load_all_label_blocks(lines)
+
+        for row_letter in ROWS:
+            for col_num in COLS:
+                well = f"{row_letter}{col_num}"
+                sample_name = plate_map[row_letter][col_num - 1]
+                meta = parse_sample_name(sample_name)
+
+                replicate = meta["replicate"]
+                if meta["sample_type"] == "MediaBlank":
+                    replicate = assign_media_replicate(col_num)
+
+                for label_name, wavelength in LABEL_WAVELENGTHS.items():
+                    absorbance = label_blocks.get(label_name, {}).get(well, np.nan)
+
+                    all_rows.append({
+                        "group_stub": group_stub,
+                        "file_name": os.path.basename(filepath),
+                        "file_path": filepath,
+                        "timepoint": tp,
+                        "datetime": header["datetime"],
+                        "header_date": header["header_date"],
+                        "header_time": header["header_time"],
+                        "label_start_time": header["label_start_time"],
+                        "well": well,
+                        "row": row_letter,
+                        "column": col_num,
+                        "sample_name": sample_name,
+                        "sample_type": meta["sample_type"],
+                        "adv": meta["adv"],
+                        "concentration": meta["concentration"],
+                        "replicate": replicate,
+                        "no_bact": meta["no_bact"],
+                        "label_name": label_name,
+                        "wavelength_nm": wavelength,
+                        "absorbance": absorbance,
+                    })
+
+    df = pd.DataFrame(all_rows)
+    if df.empty:
+        raise ValueError(f"No data loaded for group {group}.")
+
+    tp_order = {tp: i for i, tp in enumerate(TIMEPOINTS)}
+    df["tp_num"] = df["timepoint"].map(tp_order)
+
+    # robust actual-time extraction
+    df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
+
+    # first try actual parsed datetimes
+    if df["datetime"].notna().any():
+        min_dt = df["datetime"].dropna().min()
+        df["hours_from_start"] = (
+            df["datetime"] - min_dt
+        ).dt.total_seconds() / 3600.0
+    else:
+        # only fallback if absolutely no datetime parsed
+        print("[warn] No valid datetimes parsed; falling back to tp_num.")
+        df["hours_from_start"] = df["tp_num"].astype(float)
+        print("\nParsed timestamps:")
+    
+    print("\nParsed timestamps:")
+	# print(df[["timepoint", "tp_num", "datetime", "hours_from_start"]]
+	#     .drop_duplicates()
+	#     .sort_values("tp_num")
+	#     .to_string(index=False))  
+
+    raw_out = os.path.join(output_dir, f"toxicity_{group_stub}_extracted_long_multilabel.csv")
+    df.to_csv(raw_out, index=False)
+    print(f"Saved: {raw_out}")
+
+    ts_out = os.path.join(output_dir, f"toxicity_{group_stub}_timestamps.csv")
+    (
+        df[["file_name", "timepoint", "tp_num", "datetime", "hours_from_start"]]
+        .drop_duplicates()
+        .sort_values(["tp_num", "datetime"])
+        .to_csv(ts_out, index=False)
+    )
+    print(f"Saved: {ts_out}")
+
+    return df
+
+
+# ============================================================
+# CALIBRATION BUILDING
+# ============================================================
+def build_b1_calibration(df_group, output_dir):
+    """
+    Fit dye coefficient:
+        A(lambda) = b1_eff(lambda) * c_dye
+
+    using additive NOBACT wells at t0
+    """
+    calib_rows = []
+
+    df0 = df_group[
+        (df_group["sample_type"] == "additive") &
+        (df_group["no_bact"] == True) &
+        (df_group["timepoint"] == "t0")
+    ].copy()
+
+    for adv in sorted(df0["adv"].dropna().unique()):
+        adv_df = df0[df0["adv"] == adv].copy()
+
+        for label_name, wl in LABEL_WAVELENGTHS.items():
+            sub = adv_df[adv_df["label_name"] == label_name].copy()
+
+            grp = (
+                sub.groupby("concentration", dropna=False)["absorbance"]
+                .mean()
+                .reset_index()
+                .sort_values("concentration")
+            )
+
+            slope = fit_slope_through_origin(
+                grp["concentration"].values,
+                grp["absorbance"].values
+            )
+
+            calib_rows.append({
+                "adv": int(adv),
+                "label_name": label_name,
+                "wavelength_nm": wl,
+                "b1_eff": slope,
+            })
+
+    b1_table = pd.DataFrame(calib_rows)
+    out = os.path.join(output_dir, "b1_eff_dye_calibration.csv")
+    b1_table.to_csv(out, index=False)
+    print(f"Saved: {out}")
+
+    return b1_table
+
+def build_b2_cell_calibration(cell_calibration_csv, output_dir):
+    """
+    Build cell-scattering calibration from measured P. lemoignei
+    concentration standards.
+
+    Expected CSV format:
+        concentration,wavelength,absorbance_1,absorbance_2,absorbance_3,absorbance_4
+
+    Model:
+        A(lambda) = b2_eff(lambda) * c2
+    """
+    calib = pd.read_csv(cell_calibration_csv)
+
+    calib.columns = [c.strip().lower() for c in calib.columns]
+
+    concentration_col = "concentration"
+    wavelength_col = "wavelength"
+
+    replicate_cols = [
+        c for c in calib.columns
+        if c.startswith("absorbance")
+    ]
+
+    if concentration_col not in calib.columns:
+        raise ValueError("Missing concentration column.")
+
+    if wavelength_col not in calib.columns:
+        raise ValueError("Missing wavelength column.")
+
+    if len(replicate_cols) == 0:
+        raise ValueError("No absorbance replicate columns found.")
+
+    calib_long = calib.melt(
+        id_vars=[concentration_col, wavelength_col],
+        value_vars=replicate_cols,
+        var_name="replicate",
+        value_name="absorbance",
+    )
+
+    calib_long["concentration"] = pd.to_numeric(
+        calib_long["concentration"],
+        errors="coerce",
+    )
+    calib_long["wavelength"] = pd.to_numeric(
+        calib_long["wavelength"],
+        errors="coerce",
+    )
+    calib_long["absorbance"] = pd.to_numeric(
+        calib_long["absorbance"],
+        errors="coerce",
+    )
+
+    calib_long = calib_long.dropna(
+        subset=["concentration", "wavelength", "absorbance"]
+    )
+
+    calib_long["label_name"] = calib_long["wavelength"].map({
+        350: "Label1",
+        610: "Label2",
+        750: "Label3",
+    })
+
+    calib_summary = (
+        calib_long
+        .groupby(["label_name", "wavelength", "concentration"], dropna=False)
+        ["absorbance"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+    )
+
+    calib_rows = []
+
+    for label_name, sub in calib_summary.groupby("label_name"):
+        slope = fit_slope_through_origin(
+            sub["concentration"].values,
+            sub["mean"].values,
+        )
+
+        calib_rows.append({
+            "label_name": label_name,
+            "wavelength_nm": sub["wavelength"].iloc[0],
+            "b2_eff": slope,
+        })
+
+    b2_table = pd.DataFrame(calib_rows)
+
+    b2_table.to_csv(
+        os.path.join(output_dir, "b2_eff_cell_calibration.csv"),
+        index=False,
+    )
+
+    calib_long.to_csv(
+        os.path.join(output_dir, "cell_calibration_long.csv"),
+        index=False,
+    )
+
+    calib_summary.to_csv(
+        os.path.join(output_dir, "cell_calibration_summary.csv"),
+        index=False,
+    )
+
+    return b2_table, calib_summary
+
+
+def build_media_control_summary(df_group, output_dir):
+    """
+    Build media control summary from MediaBlank - MediaBlank_NOBACT
+    at each wavelength, then estimate an effective media c2 using the
+    same b2_eff regression idea. This gives one media-control curve per plate/group.
+    """
+    media_df = df_group[
+        (df_group["sample_type"] == "MediaBlank") &
+        (df_group["no_bact"] == False)
+    ].copy()
+
+    media_nobact_df = df_group[
+        (df_group["sample_type"] == "MediaBlank") &
+        (df_group["no_bact"] == True)
+    ].copy()
+
+    nobact_lookup = media_nobact_df[
+        ["timepoint", "replicate", "label_name", "absorbance"]
+    ].rename(columns={"absorbance": "absorbance_nobact"})
+
+    media_merged = media_df.merge(
+        nobact_lookup,
+        on=["timepoint", "replicate", "label_name"],
+        how="left"
+    )
+
+    media_merged["delta_absorbance"] = (
+        media_merged["absorbance"] - media_merged["absorbance_nobact"]
+    )
+
+    out_long = os.path.join(output_dir, "media_control_long.csv")
+    media_merged.to_csv(out_long, index=False)
+    print(f"Saved: {out_long}")
+
+    media_summary = (
+        media_merged.groupby(
+            ["timepoint", "tp_num", "datetime", "hours_from_start", "label_name"],
+            dropna=False
+        )["delta_absorbance"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .sort_values(["tp_num", "label_name"])
+    )
+
+    out_summary = os.path.join(output_dir, "media_control_summary.csv")
+    media_summary.to_csv(out_summary, index=False)
+    print(f"Saved: {out_summary}")
+
+    return media_merged, media_summary
+
+def build_media_c2prime_summary(df_group, b2_table, output_dir):
+    """
+    Estimate media-only c2' from the media control using:
+        A(lambda) = b2_eff(lambda) * c2_prime_media
+    with c1 fixed to zero.
+    """
+    media_df = df_group[
+        (df_group["sample_type"] == "MediaBlank") &
+        (df_group["no_bact"] == False)
+    ].copy()
+
+    media_nobact_df = df_group[
+        (df_group["sample_type"] == "MediaBlank") &
+        (df_group["no_bact"] == True)
+    ].copy()
+
+    nobact_lookup = media_nobact_df[
+        ["timepoint", "replicate", "label_name", "absorbance"]
+    ].rename(columns={"absorbance": "absorbance_nobact"})
+
+    media_merged = media_df.merge(
+        nobact_lookup,
+        on=["timepoint", "replicate", "label_name"],
+        how="left"
+    )
+
+    media_merged["delta_absorbance"] = (
+        media_merged["absorbance"] - media_merged["absorbance_nobact"]
+    )
+
+    rows = []
+    group_cols = ["replicate", "timepoint", "tp_num", "datetime", "hours_from_start"]
+
+    for keys, sub in media_merged.groupby(group_cols, dropna=False):
+        rep, tp, tp_num, dt, hrs = keys
+
+        obs = []
+        b2_vec = []
+
+        for label_name in ALL_LABELS:
+            obs_row = sub[sub["label_name"] == label_name]
+            obs_val = obs_row["delta_absorbance"].iloc[0] if not obs_row.empty else np.nan
+
+            b2_row = b2_table[b2_table["label_name"] == label_name]
+            b2_val = b2_row["b2_eff"].iloc[0] if not b2_row.empty else np.nan
+
+            obs.append(obs_val)
+            b2_vec.append(b2_val)
+
+        y = np.asarray(obs, dtype=float)
+        x = np.asarray(b2_vec, dtype=float)
+
+        mask = np.isfinite(y) & np.isfinite(x)
+        y = y[mask]
+        x = x[mask]
+
+        if tp == "t0":
+            c2_prime_media = 0.0
+            rss = np.sum(y**2) if len(y) else np.nan
+        elif len(y) < 1 or np.allclose(np.sum(x**2), 0):
+            c2_prime_media = np.nan
+            rss = np.nan
+        else:
+            c2_prime_media = np.sum(x * y) / np.sum(x**2)
+            c2_prime_media = max(0.0, c2_prime_media)
+            rss = np.sum((y - x * c2_prime_media) ** 2)
+
+        rows.append({
+            "replicate": rep,
+            "timepoint": tp,
+            "tp_num": tp_num,
+            "datetime": dt,
+            "hours_from_start": hrs,
+            "c2_prime_media": c2_prime_media,
+            "rss": rss,
+        })
+
+    media_c2 = pd.DataFrame(rows).sort_values(["tp_num", "replicate"])
+
+    out_long = os.path.join(output_dir, "media_c2prime_long.csv")
+    media_c2.to_csv(out_long, index=False)
+    print(f"Saved: {out_long}")
+
+    media_c2_summary = (
+        media_c2.groupby(["timepoint", "tp_num", "datetime", "hours_from_start"], dropna=False)["c2_prime_media"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .sort_values("tp_num")
+    )
+
+    out_summary = os.path.join(output_dir, "media_c2prime_summary.csv")
+    media_c2_summary.to_csv(out_summary, index=False)
+    print(f"Saved: {out_summary}")
+
+    return media_c2, media_c2_summary
+# ============================================================
+# REGRESSION
+# ============================================================
+def run_effective_two_component_regression(df_group, b1_table, b2_table, output_dir):
+    """
+    Solve at each additive / concentration / replicate / timepoint:
+
+        A_350 = b1_350 * c1_prime + b2_350 * c2_prime
+        A_610 = b1_610 * c1_prime + b2_610 * c2_prime
+        A_750 = b1_750 * c1_prime + b2_750 * c2_prime
+    """
+    bact_df = df_group[
+        (df_group["sample_type"] == "additive") &
+        (df_group["no_bact"] == False)
+    ].copy()
+
+    nobact_df = df_group[
+        (df_group["sample_type"] == "additive") &
+        (df_group["no_bact"] == True)
+    ].copy()
+
+    nobact_lookup = nobact_df[
+        ["timepoint", "adv", "concentration", "replicate", "label_name", "absorbance"]
+    ].rename(columns={"absorbance": "absorbance_nobact"})
+
+    merged = bact_df.merge(
+        nobact_lookup,
+        on=["timepoint", "adv", "concentration", "replicate", "label_name"],
+        how="left"
+    )
+
+    results = []
+
+    group_cols = ["adv", "concentration", "replicate", "timepoint", "tp_num", "datetime", "hours_from_start"]
+
+    for keys, sub in merged.groupby(group_cols, dropna=False):
+        adv, conc, rep, tp, tp_num, dt, hrs = keys
+
+        obs = []
+        b1_vec = []
+        b2_vec = []
+
+        for label_name in ALL_LABELS:
+            obs_row = sub[sub["label_name"] == label_name]
+            obs_val = obs_row["absorbance"].iloc[0] if not obs_row.empty else np.nan
+
+            b1_row = b1_table[(b1_table["adv"] == adv) & (b1_table["label_name"] == label_name)]
+            b2_row = b2_table[b2_table["label_name"] == label_name]
+
+            b1_val = b1_row["b1_eff"].iloc[0] if not b1_row.empty else np.nan
+            b2_val = b2_row["b2_eff"].iloc[0] if not b2_row.empty else np.nan
+
+            obs.append(obs_val)
+            b1_vec.append(b1_val)
+            b2_vec.append(b2_val)
+
+        if tp == "t0":
+            # force cell scattering term to start at zero
+            c1_prime, rss = solve_c1_only(obs, b1_vec)
+            c2_prime = 0.0
+            if np.isfinite(c1_prime):
+                c1_prime = max(0.0, c1_prime)
+        else:
+            c1_prime, c2_prime, rss = solve_c1_c2(
+                obs, b1_vec, b2_vec, nonnegative=True)
+            c1_prime, c2_prime, rss = solve_c1_c2(obs, b1_vec, b2_vec)
+
+        pred = []
+        for i in range(3):
+            if np.isfinite(c1_prime) and np.isfinite(c2_prime) and np.isfinite(b1_vec[i]) and np.isfinite(b2_vec[i]):
+                pred.append(b1_vec[i] * c1_prime + b2_vec[i] * c2_prime)
+            else:
+                pred.append(np.nan)
+
+        results.append({
+            "adv": adv,
+            "concentration": conc,
+            "replicate": rep,
+            "timepoint": tp,
+            "tp_num": tp_num,
+            "datetime": dt,
+            "hours_from_start": hrs,
+            "A_350_obs": obs[0],
+            "A_610_obs": obs[1],
+            "A_750_obs": obs[2],
+            "b1_350": b1_vec[0],
+            "b1_610": b1_vec[1],
+            "b1_750": b1_vec[2],
+            "b2_350": b2_vec[0],
+            "b2_610": b2_vec[1],
+            "b2_750": b2_vec[2],
+            "A_350_pred": pred[0],
+            "A_610_pred": pred[1],
+            "A_750_pred": pred[2],
+            "c1_prime": c1_prime,
+            "c2_prime": c2_prime,
+            "rss": rss,
+        })
+
+    reg_table = pd.DataFrame(results)
+    reg_table = reg_table.sort_values(["adv", "concentration", "replicate", "tp_num", "datetime"])
+
+    out = os.path.join(output_dir, "effective_absorbance_regression_results.csv")
+    reg_table.to_csv(out, index=False)
+    print(f"Saved: {out}")
+
+    return reg_table
+
+
+# ============================================================
+# INDIVIDUAL ADDITIVE PLOTS
+# ============================================================
+def plot_single_metric_per_additive(
+    reg_table,
+    group,
+    value_col,
+    ylabel,
+    file_suffix,
+    media_c2_summary=None
+):
+    for adv in group:
+        fig, ax = plt.subplots(figsize=(7, 7))
+
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+        if adv_df.empty:
+            plt.close(fig)
+            continue
+
+        for conc in CONCENTRATIONS:
+            PLOT_CONCENTRATIONS = {c: c/2 for c in CONCENTRATIONS}
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+            reps = sorted(conc_df["replicate"].dropna().unique())
+
+            for rep in reps:
+                rep_df = conc_df[conc_df["replicate"] == rep].copy().sort_values("hours_from_start")
+                x = get_time_values(rep_df)
+                y = rep_df[value_col].values
+
+                ax.plot(
+                    x, y,
+                    marker=marker_style,
+                    linewidth=0,
+                    markersize=6,
+                    markerfacecolor=color,
+                    markeredgecolor="black",
+                    alpha=0.75,
+                    label=f"{PLOT_CONCENTRATIONS[conc]:.2f} mg/mL" if rep == reps[0] else None,
+                    zorder=3
+                )
+
+            grp = (
+                conc_df.groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[value_col]
+                .agg(["mean", "std"])
+                .reset_index()
+                .sort_values("hours_from_start")
+            )
+
+            ax.errorbar(
+                grp["hours_from_start"].values,
+                grp["mean"].values,
+                yerr=grp["std"].fillna(0).values,
+                marker=marker_style,
+                linewidth=4.0,
+                capsize=3,
+                color="black",
+                markerfacecolor="black",
+                markeredgecolor="black",
+                zorder=1
+            )
+            ax.errorbar(
+                grp["hours_from_start"].values,
+                grp["mean"].values,
+                yerr=grp["std"].fillna(0).values,
+                marker=marker_style,
+                linewidth=2.2,
+                capsize=3,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                zorder=2
+            )
+
+        # add media control only to c2 plot
+        if value_col == "c2_prime" and media_c2_summary is not None and not media_c2_summary.empty:
+            media_grp = media_c2_summary.sort_values("hours_from_start")
+
+            ax.errorbar(
+                media_grp["hours_from_start"].values,
+                media_grp["mean"].values,
+                yerr=media_grp["std"].fillna(0).values,
+                marker="s",
+                linestyle="--",
+                linewidth=2.0,
+                capsize=3,
+                color="black",
+                markerfacecolor="white",
+                markeredgecolor="black",
+                label="Media control",
+                zorder=4
+            )
+
+        ax.set_title(f"ADV{adv}: {ylabel}")
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel(ylabel)
+        ax.axhline(0, linestyle="--", linewidth=1, color="black")
+        
+        
+        clean_legend(ax)
+        fig.tight_layout()
+
+        output_dir = reg_table["output_dir"].dropna().iloc[0]
+        png_path = os.path.join(output_dir, f"ADV{adv}_{file_suffix}.png")
+        pdf_path = os.path.join(output_dir, f"ADV{adv}_{file_suffix}.pdf")
+        fig.savefig(png_path, dpi=300, bbox_inches="tight")
+        fig.savefig(pdf_path, bbox_inches="tight")
+        plt.close(fig)
+
+        print(f"Saved: {png_path}")
+        print(f"Saved: {pdf_path}")
+
+# ============================================================
+# 4x4 PLOTS
+# ============================================================
+def plot_metric_4x4(reg_table, adv_list, value_col, ylabel, title, out_png, out_pdf):
+    fig, axes = plt.subplots(4, 4, figsize=(7, 7), sharex=False, sharey=False)
+    axes = axes.flatten()
+    panel_labels = [f"({chr(97+i)})" for i in range(16)]
+
+    for i, adv in enumerate(adv_list):
+        ax = axes[i]
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+
+        if adv_df.empty:
+            ax.axis("off")
+            continue
+
+        for conc in CONCENTRATIONS:
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+            reps = sorted(conc_df["replicate"].dropna().unique())
+
+            for rep in reps:
+                rep_df = conc_df[conc_df["replicate"] == rep].copy().sort_values("hours_from_start")
+                x = get_time_values(rep_df)
+                y = rep_df[value_col].values
+
+                ax.plot(
+                    x, y,
+                    marker=marker_style,
+                    linewidth=0,
+                    markersize=5,
+                    markerfacecolor=color,
+                    markeredgecolor="black",
+                    alpha=0.75,
+                    label=f"{PLOT_CONCENTRATIONS[conc]:.2f} mg/mL" if (i == 0 and rep == reps[0]) else None,
+                    zorder=3
+                )
+
+            grp = (
+                conc_df.groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[value_col]
+                .agg(["mean", "std"])
+                .reset_index()
+                .sort_values("hours_from_start")
+            )
+
+            x = grp["hours_from_start"].values
+            y = grp["mean"].values
+            yerr = grp["std"].fillna(0).values
+
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker=marker_style,
+                linewidth=3.0,
+                capsize=2,
+                color="black",
+                markerfacecolor="black",
+                markeredgecolor="black",
+                zorder=1
+            )
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker="o",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                zorder=2
+            )
+        if value_col == "c1_prime":
+            ax.set_ylim(-0.05, 0.6)
+            add_panel_label(ax, panel_labels[i], side="right")
+        else:
+            add_panel_label(ax, panel_labels[i], side="left")
+            ax.set_ylim(-0.05, 1)
+        # ax.text(
+        #     0.5, 0.98, f"ADV{adv}",
+        #     transform=ax.transAxes,
+        #     ha="center", va="top",
+        #     fontsize=10
+        # )
+        ax.axhline(0, linestyle="--", linewidth=1, color="black", alpha=0.6)
+        
+
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel(ylabel)
+
+    #     if i % 4 == 0:
+    #         ax.set_ylabel(ylabel)
+    #     if i >= 12:
+    #         ax.set_xlabel(get_time_axis_label(reg_table))
+
+    # for j in range(len(adv_list), 16):
+    #     axes[j].axis("off")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    seen = set()
+    out_h, out_l = [], []
+    for h, l in zip(handles, labels):
+        if l and l not in seen:
+            out_h.append(h)
+            out_l.append(l)
+            seen.add(l)
+
+    #if out_h:
+        #fig.legend(out_h, out_l, loc="upper center", ncol=3, frameon=True, bbox_to_anchor=(0.5, 1.01))
+
+    #fig.suptitle(title, y=1.03, fontsize=13)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {out_png}")
+    print(f"Saved: {out_pdf}")
+
+
+def plot_metric_overlay_4x4(reg_table, adv_list, out_png, out_pdf):
+    fig, axes = plt.subplots(4, 4, figsize=(7, 7), sharex=False, sharey=False)
+    axes = axes.flatten()
+    panel_labels = [f"({chr(97+i)})" for i in range(16)]
+
+    for i, adv in enumerate(adv_list):
+        ax = axes[i]
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+
+        if adv_df.empty:
+            ax.axis("off")
+            continue
+
+        for conc in CONCENTRATIONS:
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+
+            grp = (
+                conc_df.groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[["c1_prime", "c2_prime"]]
+                .agg(["mean", "std"])
+                .reset_index()
+            )
+
+            grp.columns = [
+                "_".join([str(c) for c in col if c != ""]).rstrip("_")
+                if isinstance(col, tuple) else col
+                for col in grp.columns
+            ]
+            grp = grp.sort_values("hours_from_start")
+
+            x = grp["hours_from_start"].values
+
+            ax.errorbar(
+                x,
+                grp["c1_prime_mean"].values,
+                yerr=grp["c1_prime_std"].fillna(0).values,
+                marker="o",
+                linestyle="-",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                alpha=0.95,
+                label=f"{conc} dye" if i == 0 else None,
+                zorder=3
+            )
+
+            ax.errorbar(
+                x,
+                grp["c2_prime_mean"].values,
+                yerr=grp["c2_prime_std"].fillna(0).values,
+                marker="s",
+                linestyle="--",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor="white",
+                markeredgecolor="black",
+                alpha=0.95,
+                label=f"{conc} cells" if i == 0 else None,
+                zorder=2
+            )
+
+        # if value_col == "c2_prime":
+		#     add_panel_label(ax, panel_labels[i], side="right")
+		# else:
+		#     add_panel_label(ax, panel_labels[i], side="left")
+
+        if value_col == "c1_prime":
+            ax.set_ylim(-0.05, 0.6)
+            add_panel_label(ax, panel_labels[i], side="right")
+        else:
+            add_panel_label(ax, panel_labels[i], side="left")
+            ax.set_ylim(-0.05, 1)
+
+        # ax.text(
+        #     0.5, 0.98, f"ADV{adv}",
+        #     transform=ax.transAxes,
+        #     ha="center", va="top",
+        #     fontsize=10
+        # )
+        ax.axhline(0, linestyle="--", linewidth=1, color="black", alpha=0.6)
+        
+
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel("Effective concentration")
+
+    #     if i % 4 == 0:
+    #         ax.set_ylabel("Effective concentration")
+    #     if i >= 12:
+    #         ax.set_xlabel(get_time_axis_label(reg_table))
+
+    # for j in range(len(adv_list), 16):
+    #     axes[j].axis("off")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    seen = set()
+    out_h, out_l = [], []
+    for h, l in zip(handles, labels):
+        if l and l not in seen:
+            out_h.append(h)
+            out_l.append(l)
+            seen.add(l)
+
+    #if out_h:
+        #fig.legend(out_h, out_l, loc="upper center", ncol=3, frameon=True, bbox_to_anchor=(0.5, 1.01))
+
+    #fig.suptitle("Effective Dye and Cell Concentrations vs Time", y=1.03, fontsize=13)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {out_png}")
+    print(f"Saved: {out_pdf}")
+
+
+# ============================================================
+# PROCESS ONE GROUP
+# ============================================================
+def process_group(group):
+    group_stub = make_group_file_stub(group)
+    output_dir = os.path.join(FOLDER, f"processed_effective_absorbance_{group_stub}")
+    os.makedirs(output_dir, exist_ok=True)
+    media_c2_long, media_c2_summary = build_media_c2prime_summary(
+    df_group, b2_table, output_dir)
+
+    print("\n" + "=" * 70)
+    print(f"Processing group: {group}")
+    print("=" * 70)
+
+    df_group = load_group_data(group, output_dir)
+    b1_table = build_b1_calibration(df_group, output_dir)
+    b2_table, cell_calibration_summary = build_b2_cell_calibration(
+        CELL_CALIBRATION_CSV,
+        output_dir,
+    )
+
+    media_control_long, media_control_summary = build_media_control_summary(
+        df_group, output_dir
+    )
+
+    media_c2_long, media_c2_summary = build_media_c2prime_summary(
+        df_group, b2_table, output_dir
+    )
+
+    reg_table = run_effective_two_component_regression(df_group, b1_table, b2_table, output_dir)
+
+    reg_table["output_dir"] = output_dir
+
+    c1_summary = (
+        reg_table.groupby(["adv", "concentration", "timepoint", "tp_num", "hours_from_start"], dropna=False)["c1_prime"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .sort_values(["adv", "concentration", "tp_num"])
+    )
+    c2_summary = (
+        reg_table.groupby(["adv", "concentration", "timepoint", "tp_num", "hours_from_start"], dropna=False)["c2_prime"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .sort_values(["adv", "concentration", "tp_num"])
+    )
+
+    c1_summary.to_csv(os.path.join(output_dir, "c1prime_summary.csv"), index=False)
+    c2_summary.to_csv(os.path.join(output_dir, "c2prime_summary.csv"), index=False)
+
+    print(f"Saved: {os.path.join(output_dir, 'c1prime_summary.csv')}")
+    print(f"Saved: {os.path.join(output_dir, 'c2prime_summary.csv')}")
+
+    plot_single_metric_per_additive(
+        reg_table=reg_table,
+        group=group,
+        value_col="c1_prime",
+        ylabel="c1′ (effective dye term)",
+        file_suffix="c1prime_effective_dye",
+        media_c2_summary=None
+    )
+
+    plot_single_metric_per_additive(
+        reg_table=reg_table,
+        group=group,
+        value_col="c2_prime",
+        ylabel="c2′ (cell scattering term)",
+        file_suffix="c2prime_cell_scattering",
+        media_c2_summary=media_c2_summary
+    )
+    for adv in group:
+        fig, ax = plt.subplots(figsize=(7, 7))
+
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+        if adv_df.empty:
+            plt.close(fig)
+            continue
+
+        for conc in CONCENTRATIONS:
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+            reps = sorted(conc_df["replicate"].dropna().unique())
+
+            for rep in reps:
+                rep_df = conc_df[conc_df["replicate"] == rep].copy().sort_values("hours_from_start")
+                x = get_time_values(rep_df)
+                y = rep_df[value_col].values
+
+                ax.plot(
+                    x, y,
+                    marker="o",
+                    linewidth=0,
+                    markersize=6,
+                    markerfacecolor=color,
+                    markeredgecolor="black",
+                    alpha=0.75,
+                    label=f"{PLOT_CONCENTRATIONS[conc]:.2f} mg/mL" if rep == reps[0] else None,
+                    zorder=3
+                )
+
+            grp = (
+                conc_df.groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[value_col]
+                .agg(["mean", "std"])
+                .reset_index()
+                .sort_values("hours_from_start")
+            )
+
+            x = grp["hours_from_start"].values
+            y = grp["mean"].values
+            yerr = grp["std"].fillna(0).values
+
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker="o",
+                linewidth=4.0,
+                capsize=3,
+                color="black",
+                markerfacecolor="black",
+                markeredgecolor="black",
+                zorder=1
+            )
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker="o",
+                linewidth=2.2,
+                capsize=3,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                zorder=2
+            )
+
+        # media overlay only makes sense on c2 plots
+        if value_col == "c2_prime" and media_c2_summary is not None and not media_c2_summary.empty:
+            media_grp = media_c2_summary.sort_values("hours_from_start")
+
+            ax.errorbar(
+                media_grp["hours_from_start"].values,
+                media_grp["mean"].values,
+                yerr=media_grp["std"].fillna(0).values,
+                marker="s",
+                linestyle="--",
+                linewidth=2.0,
+                capsize=3,
+                color="black",
+                markerfacecolor="white",
+                markeredgecolor="black",
+                label="Media control",
+                zorder=4
+            )
+
+        #ax.set_title(f"ADV{adv}: {ylabel}")
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel(ylabel)
+
+        ax.axhline(0, linestyle="--", linewidth=1, color="black", alpha=0.6)
+        
+
+        clean_legend(ax)
+        fig.tight_layout()
+
+        output_dir = reg_table["output_dir"].dropna().iloc[0]
+        png_path = os.path.join(output_dir, f"ADV{adv}_{file_suffix}.png")
+        pdf_path = os.path.join(output_dir, f"ADV{adv}_{file_suffix}.pdf")
+        fig.savefig(png_path, dpi=300, bbox_inches="tight")
+        fig.savefig(pdf_path, bbox_inches="tight")
+        plt.close(fig)
+
+        print(f"Saved: {png_path}")
+        print(f"Saved: {pdf_path}")
+
+
+# ============================================================
+# GLOBAL 4x4 PLOTS
+# ============================================================
+def plot_metric_4x4(
+    reg_table,
+    adv_list,
+    value_col,
+    ylabel,
+    title,
+    out_png,
+    out_pdf,
+    media_c2_summary=None
+):
+    fig, axes = plt.subplots(4, 4, figsize=(7, 7), sharex=False, sharey=False)
+    axes = axes.flatten()
+    panel_labels = [f"({chr(97+i)})" for i in range(16)]
+
+    for i, adv in enumerate(adv_list):
+        ax = axes[i]
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+
+        if adv_df.empty:
+            ax.axis("off")
+            continue
+
+        for conc in CONCENTRATIONS:
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+            reps = sorted(conc_df["replicate"].dropna().unique())
+
+            for rep in reps:
+                rep_df = conc_df[conc_df["replicate"] == rep].copy().sort_values("hours_from_start")
+                x = get_time_values(rep_df)
+                y = rep_df[value_col].values
+
+                ax.plot(
+                    x, y,
+                    marker="o",
+                    linewidth=0,
+                    markersize=5,
+                    markerfacecolor=color,
+                    markeredgecolor="black",
+       				alpha=0.75,
+                    label=f"{PLOT_CONCENTRATIONS[conc]:.2f} mg/mL" if (i == 0 and rep == reps[0]) else None,
+                    zorder=3
+                )
+
+            grp = (
+                conc_df.groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[value_col]
+                .agg(["mean", "std"])
+                .reset_index()
+                .sort_values("hours_from_start")
+            )
+
+            x = grp["hours_from_start"].values
+            y = grp["mean"].values
+            yerr = grp["std"].fillna(0).values
+
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker="o",
+                linewidth=3.0,
+                capsize=2,
+                color="black",
+                markerfacecolor="black",
+                markeredgecolor="black",
+                zorder=1
+            )
+            ax.errorbar(
+                x, y, yerr=yerr,
+                marker="o",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                zorder=2
+            )
+
+        if value_col == "c2_prime" and media_c2_summary is not None and not media_c2_summary.empty:
+            media_grp = media_c2_summary.sort_values("hours_from_start")
+
+            # ax.errorbar(
+            #     media_grp["hours_from_start"].values,
+            #     media_grp["mean"].values,
+            #     yerr=media_grp["std"].fillna(0).values,
+            #     marker="s",
+            #     linestyle="--",
+            #     linewidth=1.8,
+            #     capsize=2,
+            #     color="black",
+            #     markerfacecolor="white",
+            #     markeredgecolor="black",
+            #     label="Media control" if i == 0 else None,
+            #     zorder=4
+            # )
+            ax.plot(
+                media_grp["hours_from_start"].values,
+                media_grp["mean"].values,
+                marker="D",
+                linestyle=":",
+                linewidth=2.0,
+                color="black",
+                markerfacecolor="white",
+                markeredgecolor="black",
+                markersize=5,
+                label="Average media control" if i == 0 else None,
+                zorder=4,
+            )
+
+        # if value_col == "c2_prime":
+		#     add_panel_label(ax, panel_labels[i], side="right")
+		# else:
+		#     add_panel_label(ax, panel_labels[i], side="left")
+
+
+        if value_col == "c1_prime":
+            ax.set_ylim(-0.05, 0.6)
+            add_panel_label(ax, panel_labels[i], side="right")
+        else:
+            add_panel_label(ax, panel_labels[i], side="left")
+            ax.set_ylim(-0.05, 1)
+
+        # ax.text(
+        #     0.5, 0.98, f"ADV{adv}",
+        #     transform=ax.transAxes,
+        #     ha="center", va="top",
+        #     fontsize=10
+        # )
+        ax.axhline(0, linestyle="--", linewidth=1, color="black", alpha=0.6)
+        
+
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel(ylabel)
+
+    #     if i % 4 == 0:
+    #         ax.set_ylabel(ylabel)
+    #     if i >= 12:
+    #         ax.set_xlabel(get_time_axis_label(reg_table))
+
+    # for j in range(len(adv_list), 16):
+    #     axes[j].axis("off")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    seen = set()
+    out_h, out_l = [], []
+    for h, l in zip(handles, labels):
+        if l and l not in seen:
+            out_h.append(h)
+            out_l.append(l)
+            seen.add(l)
+
+    #if out_h:
+        #fig.legend(out_h, out_l, loc="upper center", ncol=4, frameon=True, bbox_to_anchor=(0.5, 1.01))
+
+    #fig.suptitle(title, y=1.03, fontsize=13)
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {out_png}")
+    print(f"Saved: {out_pdf}")
+
+
+def plot_metric_overlay_4x4(reg_table, adv_list, out_png, out_pdf, media_c2_summary=None):
+    fig, axes = plt.subplots(4, 4, figsize=(7, 7), sharex=False, sharey=False)
+    axes = axes.flatten()
+    panel_labels = [f"({chr(97 + i)})" for i in range(16)]
+
+    for i, adv in enumerate(adv_list):
+        ax = axes[i]
+        adv_df = reg_table[reg_table["adv"] == adv].copy()
+
+        if adv_df.empty:
+            ax.axis("off")
+            continue
+
+        for conc in CONCENTRATIONS:
+            marker_style = CONC_MARKER_MAP.get(float(conc), "o")
+            conc_df = adv_df[adv_df["concentration"] == conc].copy()
+
+            if conc_df.empty:
+                continue
+
+            color = get_adv_conc_color(adv, conc)
+
+            grp = (
+                conc_df
+                .groupby(["timepoint", "tp_num", "hours_from_start"], dropna=False)[
+                    ["c1_prime", "c2_prime"]
+                ]
+                .agg(["mean", "std"])
+                .reset_index()
+            )
+
+            grp.columns = [
+                "_".join([str(c) for c in col if c != ""]).rstrip("_")
+                if isinstance(col, tuple)
+                else col
+                for col in grp.columns
+            ]
+
+            grp = grp.sort_values("hours_from_start")
+            x = grp["hours_from_start"].values
+
+            ax.errorbar(
+                x,
+                grp["c1_prime_mean"].values,
+                yerr=grp["c1_prime_std"].fillna(0).values,
+                marker=marker_style,
+                linestyle="-",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor=color,
+                markeredgecolor="black",
+                alpha=0.95,
+                label=f"{conc} dye" if i == 0 else None,
+                zorder=3,
+            )
+
+            ax.errorbar(
+                x,
+                grp["c2_prime_mean"].values,
+                yerr=grp["c2_prime_std"].fillna(0).values,
+                marker=marker_style,
+                linestyle="--",
+                linewidth=1.8,
+                capsize=2,
+                color=color,
+                markerfacecolor="white",
+                markeredgecolor="black",
+                alpha=0.95,
+                label=f"{conc} cells" if i == 0 else None,
+                zorder=2,
+            )
+
+        if media_c2_summary is not None and not media_c2_summary.empty:
+            media_grp = media_c2_summary.sort_values("hours_from_start")
+
+            # ax.errorbar(
+            #     media_grp["hours_from_start"].values,
+            #     media_grp["mean"].values,
+            #     yerr=media_grp["std"].fillna(0).values,
+            #     marker="D",
+            #     linestyle=":",
+            #     linewidth=1.6,
+            #     capsize=2,
+            #     color="black",
+            #     markerfacecolor="white",
+            #     markeredgecolor="black",
+            #     label="Media control" if i == 0 else None,
+            #     zorder=1,
+            # )
+            ax.plot(
+                media_grp["hours_from_start"].values,
+                media_grp["mean"].values,
+                marker="D",
+                linestyle=":",
+                linewidth=2.0,
+                color="black",
+                markerfacecolor="white",
+                markeredgecolor="black",
+                markersize=5,
+                label="Average media control" if i == 0 else None,
+                zorder=4,
+            )
+
+        ax.axhline(0, linestyle="--", linewidth=1, color="black", alpha=0.6)
+        if media_c2_summary is not None and not media_c2_summary.empty:
+            media_grp = media_c2_summary.sort_values("hours_from_start")
+
+            ax.errorbar(
+                media_grp["hours_from_start"].values,
+                media_grp["mean"].values,
+                yerr=media_grp["std"].fillna(0).values,
+                marker="D",
+                linestyle=":",
+                linewidth=1.6,
+                capsize=2,
+                color="black",
+                markerfacecolor="white",
+                markeredgecolor="black",
+                label="Measured cell control" if i == 0 else None,
+                zorder=4,
+            )
+
+        add_panel_label(ax, panel_labels[i])
+
+        ax.text(
+            0.5,
+            0.98,
+            f"ADV{adv}",
+            transform=ax.transAxes,
+            ha="center",
+            va="top",
+            fontsize=10,
+        )
+
+        ax.set_xlabel(get_time_axis_label(reg_table))
+        ax.set_ylabel("Normalized concentration")
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    seen = set()
+    out_h, out_l = [], []
+
+    for h, l in zip(handles, labels):
+        if l and l not in seen:
+            out_h.append(h)
+            out_l.append(l)
+            seen.add(l)
+
+    # Uncomment if you want a shared legend:
+    # if out_h:
+    #     fig.legend(
+    #         out_h,
+    #         out_l,
+    #         loc="upper center",
+    #         ncol=4,
+    #         frameon=True,
+    #         bbox_to_anchor=(0.5, 1.01),
+    #     )
+
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {out_png}")
+    print(f"Saved: {out_pdf}")
+
+def plot_global_4x4_from_all_groups(all_reg_tables, all_media_c2_summaries, output_root):
+    full_reg = pd.concat(all_reg_tables, ignore_index=True)
+    full_media_c2 = pd.concat(all_media_c2_summaries, ignore_index=True)
+
+    # average media control across plates at matched times
+    global_media_c2 = (
+        full_media_c2.groupby(["timepoint", "tp_num", "datetime", "hours_from_start"], dropna=False)["mean"]
+        .mean()
+        .reset_index()
+        .merge(
+            full_media_c2.groupby(["timepoint", "tp_num", "datetime", "hours_from_start"], dropna=False)["std"]
+            .mean()
+            .reset_index(),
+            on=["timepoint", "tp_num", "datetime", "hours_from_start"],
+            suffixes=("_mean", "_std")
+        )
+    )
+    global_media_c2 = global_media_c2.rename(columns={"mean_mean": "mean", "std_std": "std"})
+
+    all_additives = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 31, 32]
+
+    plot_metric_4x4(
+        reg_table=full_reg,
+        adv_list=all_additives,
+        value_col="c1_prime",
+        ylabel="c1′",
+        title="4×4 Effective Dye Concentration",
+        out_png=os.path.join(output_root, "ALL_grid4x4_c1prime_effective_dye.png"),
+        out_pdf=os.path.join(output_root, "ALL_grid4x4_c1prime_effective_dye.pdf"),
+        media_c2_summary=None
+    )
+
+    plot_metric_4x4(
+        reg_table=full_reg,
+        adv_list=all_additives,
+        value_col="c2_prime",
+        ylabel="c2′",
+        title="4×4 Cell Scattering Concentration",
+        out_png=os.path.join(output_root, "ALL_grid4x4_c2prime_cell_scattering.png"),
+        out_pdf=os.path.join(output_root, "ALL_grid4x4_c2prime_cell_scattering.pdf"),
+        media_c2_summary=global_media_c2
+    )
+
+    plot_metric_overlay_4x4(
+        reg_table=full_reg,
+        adv_list=all_additives,
+        out_png=os.path.join(output_root, "ALL_grid4x4_overlay_dye_and_cells.png"),
+        out_pdf=os.path.join(output_root, "ALL_grid4x4_overlay_dye_and_cells.pdf"),
+        media_c2_summary=global_media_c2
+    )
+
+# ============================================================
+# MAIN
+# ============================================================
+if __name__ == "__main__":
+    all_reg_tables = []
+    all_media_c2_summaries = []
+    output_root = os.path.join(FOLDER, "processed_effective_absorbance_ALL")
+    os.makedirs(output_root, exist_ok=True)
+
+    for group in ADDITIVE_GROUPS:
+        group_stub = make_group_file_stub(group)
+        output_dir = os.path.join(FOLDER, f"processed_effective_absorbance_{group_stub}")
+        os.makedirs(output_dir, exist_ok=True)
+
+        print("\n" + "=" * 70)
+        print(f"Processing group: {group}")
+        print("=" * 70)
+
+        df_group = load_group_data(group, output_dir)
+
+        b1_table = build_b1_calibration(df_group, output_dir)
+        b2_table, cell_calibration_summary = build_b2_cell_calibration(
+            CELL_CALIBRATION_CSV,
+            output_dir,
+        )
+
+        media_control_long, media_control_summary = build_media_control_summary(
+            df_group, output_dir
+        )
+
+        media_c2_long, media_c2_summary = build_media_c2prime_summary(
+            df_group, b2_table, output_dir
+        )
+
+        reg_table = run_effective_two_component_regression(
+            df_group,
+            b1_table,
+            b2_table,
+            output_dir
+        )
+
+        reg_table["output_dir"] = output_dir
+
+        c1_summary = (
+            reg_table.groupby(["adv", "concentration", "timepoint", "tp_num", "hours_from_start"], dropna=False)["c1_prime"]
+            .agg(["mean", "std", "count"])
+            .reset_index()
+            .sort_values(["adv", "concentration", "tp_num"])
+        )
+        c2_summary = (
+            reg_table.groupby(["adv", "concentration", "timepoint", "tp_num", "hours_from_start"], dropna=False)["c2_prime"]
+            .agg(["mean", "std", "count"])
+            .reset_index()
+            .sort_values(["adv", "concentration", "tp_num"])
+        )
+
+        c1_summary.to_csv(os.path.join(output_dir, "c1prime_summary.csv"), index=False)
+        c2_summary.to_csv(os.path.join(output_dir, "c2prime_summary.csv"), index=False)
+
+        print(f"Saved: {os.path.join(output_dir, 'c1prime_summary.csv')}")
+        print(f"Saved: {os.path.join(output_dir, 'c2prime_summary.csv')}")
+
+        plot_single_metric_per_additive(
+            reg_table=reg_table,
+            group=group,
+            value_col="c1_prime",
+            ylabel="c1′",
+            file_suffix="c1prime_effective_dye",
+            media_c2_summary=None
+        )
+
+        plot_single_metric_per_additive(
+            reg_table=reg_table,
+            group=group,
+            value_col="c2_prime",
+            ylabel="c2′",
+            file_suffix="c2prime_cell_scattering",
+            media_c2_summary=media_c2_summary
+        )
+
+        all_reg_tables.append(reg_table)
+        all_media_c2_summaries.append(media_c2_summary)
+
+    plot_global_4x4_from_all_groups(all_reg_tables, all_media_c2_summaries, output_root)
+
+    print("\nAll groups finished.")
